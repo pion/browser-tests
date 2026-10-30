@@ -6,6 +6,7 @@ package testserver
 import (
 	"log"
 
+	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -30,10 +31,16 @@ func echoChannel(dc *webrtc.DataChannel) {
 }
 
 func mediaEcho(pc *webrtc.PeerConnection) error {
-	return mediaEchoObserved(pc, nil)
+	return echoMedia(pc, nil, nil)
 }
 
 func mediaEchoObserved(pc *webrtc.PeerConnection, observation *rtpRecorder) error {
+	return echoMedia(pc, observation, nil)
+}
+
+// echoMedia sends every received track back to the peer. observation, if set, records the
+// received audio. onRTCP, if set, sees the RTCP packets the peer sends about the echoed tracks.
+func echoMedia(pc *webrtc.PeerConnection, observation *rtpRecorder, onRTCP func([]rtcp.Packet)) error {
 	tracks := make(map[webrtc.RTPCodecType]*webrtc.TrackLocalStaticRTP)
 	for _, codec := range []webrtc.RTPCodecCapability{
 		{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2},
@@ -50,8 +57,12 @@ func mediaEchoObserved(pc *webrtc.PeerConnection, observation *rtpRecorder) erro
 		tracks[track.Kind()] = track
 		go func() {
 			for {
-				if _, _, readErr := sender.ReadRTCP(); readErr != nil {
+				packets, _, readErr := sender.ReadRTCP()
+				if readErr != nil {
 					return
+				}
+				if onRTCP != nil {
+					onRTCP(packets)
 				}
 			}
 		}()

@@ -21,6 +21,8 @@ import (
 )
 
 type behavior struct {
+	// newPeer builds the peer when the behavior needs its own codecs or interceptors.
+	newPeer func(webrtc.SettingEngine, webrtc.Configuration) (*webrtc.PeerConnection, error)
 	setup   func(*webrtc.PeerConnection) error
 	channel func(*webrtc.DataChannel)
 }
@@ -31,6 +33,7 @@ var behaviors = map[string]behavior{ //nolint:gochecknoglobals
 	"media-echo":        {setup: mediaEcho},
 	"red-audio-send":    {},
 	"red-audio-receive": {},
+	"flexfec-echo":      {newPeer: newFlexFECPeer, setup: flexfecEcho},
 }
 
 type peer struct {
@@ -138,6 +141,11 @@ func (s *Server) create(res http.ResponseWriter, req *http.Request) {
 
 		return
 	}
+	if body.OpusRED && selected.newPeer != nil {
+		http.Error(res, "opusRED cannot be combined with behavior "+body.Behavior, http.StatusBadRequest)
+
+		return
+	}
 	if body.CertificateCount < 0 || body.CertificateCount > 8 {
 		http.Error(res, "certificateCount must be between 0 and 8", http.StatusBadRequest)
 
@@ -172,7 +180,8 @@ func (s *Server) create(res http.ResponseWriter, req *http.Request) {
 	var pc *webrtc.PeerConnection
 	var err error
 	var observation *rtpRecorder
-	if body.OpusRED {
+	switch {
+	case body.OpusRED:
 		observation, err = newRTPRecorder(body.REDSource)
 		if err != nil {
 			http.Error(res, err.Error(), http.StatusBadRequest)
@@ -180,7 +189,9 @@ func (s *Server) create(res http.ResponseWriter, req *http.Request) {
 			return
 		}
 		pc, err = newOpusREDPeer(settings, body.Configuration, observation, redOptions)
-	} else {
+	case selected.newPeer != nil:
+		pc, err = selected.newPeer(settings, body.Configuration)
+	default:
 		pc, err = webrtc.NewAPI(webrtc.WithSettingEngine(settings)).NewPeerConnection(body.Configuration)
 	}
 	if err != nil {
