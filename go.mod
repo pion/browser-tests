@@ -5,7 +5,7 @@ go 1.24.0
 toolchain go1.27.3
 
 require (
-	github.com/pion/format v0.0.1
+	github.com/pion/format v0.0.2
 	github.com/pion/interceptor v0.1.51
 	github.com/pion/logging v0.2.4
 	github.com/pion/rtcp v1.2.20
