@@ -10,11 +10,15 @@ import (
 	"sync"
 
 	"github.com/pion/interceptor"
+	"github.com/pion/interceptor/pkg/packetdump"
+	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 )
 
 // Allow two 256-packet sources plus browser startup and padding packets.
 const maxRTPObservations = 2048
+
+var errInvalidRTPPadding = errors.New("invalid RTP padding")
 
 type redSourceOptions struct {
 	Tracks int `json:"tracks"`
@@ -41,6 +45,7 @@ type rtpSnapshot struct {
 
 // RED peers retain a bounded prefix; ordinary peers have no recorder.
 type rtpRecorder struct {
+	*packetdump.ReceiverInterceptorFactory
 	mu           sync.Mutex
 	observation  rtpSnapshot
 	sourceTracks int
@@ -55,7 +60,14 @@ func newRTPRecorder(source *redSourceOptions) (*rtpRecorder, error) {
 		return nil, errors.New("redSource tracks must be between 1 and 2")
 	}
 
-	return &rtpRecorder{sourceTracks: tracks}, nil
+	recorder := &rtpRecorder{sourceTracks: tracks}
+	receiver, err := packetdump.NewReceiverInterceptor(packetdump.PacketLog(recorder))
+	if err != nil {
+		return nil, err
+	}
+	recorder.ReceiverInterceptorFactory = receiver
+
+	return recorder, nil
 }
 
 func observeRTP(header *rtp.Header, payload []byte) observedRTP {
@@ -102,47 +114,79 @@ func (r *rtpRecorder) snapshot() rtpSnapshot {
 	}
 }
 
-func (r *rtpRecorder) NewInterceptor(_ string) (interceptor.Interceptor, error) {
-	return &rtpObserver{recorder: r}, nil
+func (r *rtpRecorder) NewInterceptor(id string) (interceptor.Interceptor, error) {
+	receiver, err := r.ReceiverInterceptorFactory.NewInterceptor(id)
+	if err != nil {
+		return nil, err
+	}
+
+	return newRTPObserver(r, receiver), nil
 }
 
-type rtpObserver struct {
+// Infer the stream type from packetdump so the same Opus filter works
+// with both the reader and processor APIs.
+type remoteReceiver[T any] interface {
+	BindRemoteStream(*interceptor.StreamInfo, T) T
+	io.Closer
+}
+
+type rtpObserver[T any] struct {
 	interceptor.NoOp
 	recorder *rtpRecorder
+	receiver remoteReceiver[T]
 }
 
-func (o *rtpObserver) BindLocalStream(info *interceptor.StreamInfo, writer interceptor.RTPWriter) interceptor.RTPWriter {
+func newRTPObserver[T any](r *rtpRecorder, receiver remoteReceiver[T]) *rtpObserver[T] {
+	return &rtpObserver[T]{recorder: r, receiver: receiver}
+}
+
+func (o *rtpObserver[T]) Close() error {
+	return o.receiver.Close()
+}
+
+func (o *rtpObserver[T]) BindLocalStream(
+	info *interceptor.StreamInfo, writer interceptor.RTPWriter,
+) interceptor.RTPWriter {
 	if !strings.EqualFold(info.MimeType, "audio/opus") {
 		return writer
 	}
 
-	return interceptor.RTPWriterFunc(func(header *rtp.Header, payload []byte, attributes interceptor.Attributes) (int, error) {
+	return interceptor.RTPWriterFunc(func(header *rtp.Header, payload []byte, attrs interceptor.Attributes) (int, error) {
 		o.recorder.record(&o.recorder.observation.Outbound, header, payload)
-		n, err := writer.Write(header, payload, attributes)
+		n, err := writer.Write(header, payload, attrs)
 		o.recorder.recordError(err)
 
 		return n, err
 	})
 }
 
-func (o *rtpObserver) BindRemoteStream(info *interceptor.StreamInfo, reader interceptor.RTPReader) interceptor.RTPReader {
+func (o *rtpObserver[T]) BindRemoteStream(info *interceptor.StreamInfo, next T) T {
 	if !strings.EqualFold(info.MimeType, "audio/opus") {
-		return reader
+		return next
 	}
-	return interceptor.RTPReaderFunc(func(buffer []byte, attributes interceptor.Attributes) (int, interceptor.Attributes, error) {
-		n, attributes, err := reader.Read(buffer, attributes)
-		if err != nil {
-			o.recorder.recordError(err)
 
-			return n, attributes, err
-		}
-		var packet rtp.Packet
-		if parseErr := packet.Unmarshal(buffer[:n]); parseErr != nil {
-			o.recorder.recordError(parseErr)
-		} else {
-			o.recorder.record(&o.recorder.observation.Inbound, &packet.Header, packet.Payload)
-		}
+	return o.receiver.BindRemoteStream(info, next)
+}
 
-		return n, attributes, nil
-	})
+func (r *rtpRecorder) LogRTCPPackets([]rtcp.Packet, interceptor.Attributes) {}
+
+func (r *rtpRecorder) LogRTPPacket(header *rtp.Header, payload []byte, _ interceptor.Attributes) {
+	// packetdump includes wire padding in the payload and shares the header.
+	if header.Padding {
+		var padding uint8
+		if len(payload) > 0 {
+			padding = payload[len(payload)-1]
+		}
+		if padding == 0 || int(padding) > len(payload) {
+			r.recordError(errInvalidRTPPadding)
+
+			return
+		}
+		padded := *header
+		padded.PaddingSize = padding
+		header = &padded
+		payload = payload[:len(payload)-int(padding)]
+	}
+
+	r.record(&r.observation.Inbound, header, payload)
 }

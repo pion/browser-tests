@@ -10,8 +10,38 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pion/interceptor"
+	"github.com/pion/rtp"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRTPObservationPadding(t *testing.T) {
+	recorder, err := newRTPRecorder(nil)
+	require.NoError(t, err)
+	registry := &interceptor.Registry{}
+	registry.Add(recorder)
+	chain, err := registry.Build("observer")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, chain.Close()) })
+
+	header := &rtp.Header{Padding: true}
+	recorder.LogRTPPacket(header, []byte{42, 0, 2}, nil)
+	recorder.LogRTPPacket(header, []byte{0, 2}, nil)
+	require.Zero(t, header.PaddingSize, "the shared header must stay unchanged")
+	snapshot := recorder.snapshot()
+	require.Empty(t, snapshot.Errors)
+	require.Len(t, snapshot.Inbound, 2)
+	require.Equal(t, []byte{42}, snapshot.Inbound[0].Payload)
+	require.Empty(t, snapshot.Inbound[1].Payload)
+	require.Equal(t, uint8(2), snapshot.Inbound[1].PaddingSize)
+
+	for _, invalid := range [][]byte{nil, {0}, {2}} {
+		recorder.LogRTPPacket(header, invalid, nil)
+	}
+	snapshot = recorder.snapshot()
+	require.Len(t, snapshot.Errors, 3)
+	require.Len(t, snapshot.Inbound, 2)
+}
 
 func TestPeerIsolationAndLifecycle(t *testing.T) {
 	server := New()
